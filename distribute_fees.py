@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 import unicodedata
 from xml.etree import ElementTree as ET
 import sys
@@ -20,24 +21,33 @@ def is_nereg(club_name):
     return "nereg" in club_name.lower()
 
 
+def tokenize(s):
+    """Split on whitespace and punctuation after normalizing."""
+    return [w for w in re.split(r"[\s,.\-/()]+", normalize(s)) if w]
+
+
 def score_name_vs_description(person_name, description):
-    name_words = normalize(person_name).split()
-    description_words = normalize(description).split()
-    if not name_words or not description_words:
+    """Fraction of name words that match any token in description.
+    Single-letter tokens are treated as initials."""
+    name_words = tokenize(person_name)
+    desc_words = tokenize(description)
+    if not name_words or not desc_words:
         return 0.0
 
-    def word_matches(nw):
+    def word_score(nw):
         if len(nw) < 3:
-            return False
-        for pw in description_words:
-            if len(pw) < 3:
-                continue
-            prefix_len = min(4, len(nw), len(pw))
-            if nw[:prefix_len] == pw[:prefix_len]:
-                return True
-        return False
+            return 0.0
+        for pw in desc_words:
+            if len(pw) >= 3:
+                prefix_len = min(4, len(nw), len(pw))
+                if nw[:prefix_len] == pw[:prefix_len]:
+                    return 1.0  # strong match
+        for pw in desc_words:
+            if len(pw) == 1 and nw[0] == pw:
+                return 0.5  # initial match (half weight — may be a conjunction)
+        return 0.0
 
-    return sum(1 for nw in name_words if word_matches(nw)) / len(name_words)
+    return sum(word_score(nw) for nw in name_words) / len(name_words)
 
 
 def assign_nereg_payments(nereg_entries, nereg_payments):
@@ -84,14 +94,24 @@ if len(sys.argv) >= 3:
             club = row["Názov klubu"]
             amount = float(row["Suma"].rstrip("€"))
             if is_nereg(club):
-                nereg_payments.append({"amount": amount, "description": row["description"], "matched": False})
+                nereg_payments.append({"amount": amount, "description": row["Popis"], "matched": False})
             else:
                 payments[club] += amount
 
-entries = sorted(
-    tree.getroot().findall("iof:PersonEntry", NS),
-    key=lambda e: e.get("entryTime", ""),
-)
+def entry_time(e):
+    el = e.find("iof:EntryTime", NS)
+    return el.text if el is not None else ""
+
+
+def total_fee(person_entry):
+    fee_el = person_entry.find("./iof:AssignedFee/iof:Fee/iof:Amount", NS)
+    assert fee_el is not None
+    total = float(fee_el.text)
+    for sr_el in person_entry.findall("./iof:ServiceRequest/iof:AssignedFee/iof:Fee/iof:Amount", NS):
+        total += float(sr_el.text)
+    return total
+
+entries = sorted(tree.getroot().findall("iof:PersonEntry", NS), key=entry_time)
 
 nereg_entries = []
 rows = []
@@ -105,16 +125,14 @@ for person_entry in entries:
     entry_id_el = person_entry.find("iof:Id", NS)
     entry_id = entry_id_el.text if entry_id_el is not None else ""
 
-    raw_time = person_entry.get("entryTime", "")
+    raw_time = entry_time(person_entry)
     if raw_time:
         y, m, d = raw_time[:10].split("-")
         date_str = f"{d}.{m}.{y}"
     else:
         date_str = ""
 
-    fee_el = person_entry.find("./iof:AssignedFee/iof:Fee/iof:Amount", NS)
-    assert fee_el is not None
-    fee = float(fee_el.text)
+    fee = total_fee(person_entry)
 
     person_name_el = person_entry.find("iof:Person/iof:Name", NS)
     given = person_name_el.find("iof:Given", NS).text if person_name_el is not None else ""
@@ -135,7 +153,7 @@ assign_nereg_payments(nereg_entries, nereg_payments)
 
 stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8-sig", newline="")
 writer = csv.writer(stdout, delimiter="\t")
-writer.writerow(["ID klubu", "Názov klubu", "ID platby", "Dátum", "Suma", "description"])
+writer.writerow(["ID klubu", "Názov klubu", "ID platby", "Dátum", "Suma", "Popis"])
 
 club_fee_totals = defaultdict(float)   # club_name -> sum of all entry fees
 club_paid_totals = defaultdict(float)  # club_name -> sum of covered amounts
@@ -152,7 +170,7 @@ for entry_record, person_entry, row in rows:
         nereg_owed.append((row[5], fee, available, class_name))
     else:
         available = float(row[4].rstrip("€"))
-        fee = float(person_entry.find("./iof:AssignedFee/iof:Fee/iof:Amount", NS).text)
+        fee = total_fee(person_entry)
         club_fee_totals[club_name] += fee
         club_paid_totals[club_name] += available
     fee_entry = person_entry.find("./iof:AssignedFee", NS)
