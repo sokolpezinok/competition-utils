@@ -1,5 +1,4 @@
 import csv
-import io
 import re
 import unicodedata
 from xml.etree import ElementTree as ET
@@ -151,13 +150,10 @@ for person_entry in entries:
 
 assign_nereg_payments(nereg_entries, nereg_payments)
 
-stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8-sig", newline="")
-writer = csv.writer(stdout, delimiter="\t")
-writer.writerow(["ID klubu", "Názov klubu", "ID platby", "Dátum", "Suma", "Popis"])
-
-club_fee_totals = defaultdict(float)   # club_name -> sum of all entry fees
-club_paid_totals = defaultdict(float)  # club_name -> sum of covered amounts
-nereg_owed = []                        # (name, fee, assigned) for nereg individuals
+club_fee_totals = defaultdict(float)
+club_paid_totals = defaultdict(float)
+nereg_owed = []
+csv_rows = []
 
 for entry_record, person_entry, row in rows:
     club_name = row[1]
@@ -177,31 +173,36 @@ for entry_record, person_entry, row in rows:
     assert fee_entry is not None
     paid = ET.SubElement(fee_entry, "PaidAmount", {"currency": "EUR"})
     paid.text = str(available)
-    writer.writerow(row)
+    csv_rows.append(row)
 
 unmatched_clubs = [(club, rem) for club, rem in payments.items() if rem > 0.001]
 unmatched_nereg = [p for p in nereg_payments if not p["matched"]]
 
 if unmatched_clubs or unmatched_nereg:
-    writer.writerow([])
-    writer.writerow(["", "Unmatched payments", "", "", "", ""])
+    csv_rows.append([])
+    csv_rows.append(["", "Unmatched payments", "", "", "", ""])
     for club, remaining in unmatched_clubs:
-        writer.writerow(["", club, "", "", f"{remaining:.2f}€", ""])
+        csv_rows.append(["", club, "", "", f"{remaining:.2f}€", ""])
     for p in unmatched_nereg:
-        writer.writerow(["", "nereg", "", "", f"{p['amount']:.2f}€", p["description"]])
+        csv_rows.append(["", "nereg", "", "", f"{p['amount']:.2f}€", p["description"]])
 
-writer.writerow([])
-writer.writerow(["", "Still to pay", "", "", "", ""])
+csv_rows.append([])
+csv_rows.append(["", "Still to pay", "", "", "", ""])
 for club_name in sorted(club_fee_totals):
     owed = club_fee_totals[club_name] - club_paid_totals[club_name]
     if owed > 0.001:
-        writer.writerow(["", club_name, "", "", f"{owed:.2f}€", ""])
+        csv_rows.append(["", club_name, "", "", f"{owed:.2f}€", ""])
 for name, fee, assigned, class_name in nereg_owed:
     owed = fee - assigned
     if owed > 0.001:
         description = f"{name} - {class_name}" if class_name else name
-        writer.writerow(["", "nereg", "", "", f"{owed:.2f}€", description])
+        csv_rows.append(["", "nereg", "", "", f"{owed:.2f}€", description])
+
+ET.indent(tree)
+tree.write(sys.stdout.buffer, encoding="UTF-8", xml_declaration=True)
 
 if len(sys.argv) >= 4:
-    ET.indent(tree)
-    tree.write(sys.argv[3], encoding="UTF-8", xml_declaration=True)
+    with open(sys.argv[3], "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f, delimiter="\t")
+        writer.writerow(["ID klubu", "Názov klubu", "ID platby", "Dátum", "Suma", "Popis"])
+        writer.writerows(csv_rows)
